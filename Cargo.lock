@@ -1121,9 +1121,12 @@ dependencies = [
 name = "ferrite-core"
 version = "0.9.14"
 dependencies = [
+ "u4fsk",
  "uafsk",
+ "udmr",
  "udsc",
  "udsp",
+ "um17",
  "upocsag",
  "usstv",
 ]
@@ -4915,6 +4918,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "u4fsk"
+version = "0.1.0"
+dependencies = [
+ "udsp",
+]
+
+[[package]]
 name = "uafsk"
 version = "0.1.0"
 dependencies = [
@@ -4928,6 +4938,10 @@ version = "0.1.0"
 dependencies = [
  "udsp",
 ]
+
+[[package]]
+name = "udmr"
+version = "0.1.0"
 
 [[package]]
 name = "uds_windows"
@@ -4984,6 +4998,10 @@ version = "0.1.0"
 dependencies = [
  "udsp",
 ]
+
+[[package]]
+name = "um17"
+version = "0.1.0"
 
 [[package]]
 name = "unescaper"

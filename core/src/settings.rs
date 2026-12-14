@@ -190,6 +190,208 @@ const PON_TEXT: TextField = TextField {
     max: 16,
     call: false,
 };
+
+/// DMR colour codes offered (0-15).
+const DMR_CC_CHOICES: [&str; 16] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+];
+/// DMR timeslots offered (1-2).
+const DMR_TS_CHOICES: [&str; 2] = ["1", "2"];
+
+/// A digital-mode setting edited on Settings itself (as the callsign is): M17's destination, the DMR subscriber
+/// ID, colour code, timeslot and default talkgroup. Each mutates `Settings`, so its record is written by `Persist`
+/// as the radio's own fields are.
+struct DigitalField {
+    id: &'static str,
+    name: &'static str,
+    help: &'static str,
+    kind: Kind,
+    choices: &'static [&'static str],
+    hint: &'static str,
+    get: fn(&Settings) -> String,
+    set: fn(&mut Settings, &str) -> Result<(), String>,
+}
+
+fn get_m17(s: &Settings) -> String {
+    String::from_utf8_lossy(s.m17_dst.as_bytes()).into_owned()
+}
+
+/// M17-2: the destination typed as a callsign (capitals, digits and /), up to ten characters; empty clears it.
+fn set_m17(s: &mut Settings, v: &str) -> Result<(), String> {
+    let v = v.trim().to_ascii_uppercase();
+    if v.len() > 10 {
+        return Err("M17 destination: up to 10 characters".into());
+    }
+    if !v.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'/') {
+        return Err("M17 destination: capitals, digits and / only".into());
+    }
+    s.m17_dst.set(v.as_bytes());
+    Ok(())
+}
+
+fn get_dmr_id(s: &Settings) -> String {
+    s.dmr_id.to_string()
+}
+
+fn get_dmr_cc(s: &Settings) -> String {
+    s.dmr_cc.to_string()
+}
+
+fn get_dmr_ts(s: &Settings) -> String {
+    s.dmr_ts.to_string()
+}
+
+fn get_dmr_tg(s: &Settings) -> String {
+    s.dmr_tg.to_string()
+}
+
+/// A typed unsigned number in a range, as the radio's own DMR fields check it (D26); empty is 0 only when 0 is in
+/// range.
+fn digital_number(name: &str, v: &str, min: u32, max: u32) -> Result<u32, String> {
+    let t = v.trim();
+    let bad = || format!("{name}: {min} to {max}");
+    if t.is_empty() {
+        return if min == 0 { Ok(0) } else { Err(bad()) };
+    }
+    if !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let n: u32 = t.parse().map_err(|_| bad())?;
+    if !(min..=max).contains(&n) {
+        return Err(bad());
+    }
+    Ok(n)
+}
+
+/// DMR-1 / D26: the subscriber ID, 24 bits (0 for none yet).
+fn set_dmr_id(s: &mut Settings, v: &str) -> Result<(), String> {
+    s.dmr_id = digital_number("DMR ID", v, 0, 0x00FF_FFFF)?;
+    Ok(())
+}
+
+fn set_dmr_cc(s: &mut Settings, v: &str) -> Result<(), String> {
+    let t = v.trim();
+    let i = DMR_CC_CHOICES
+        .iter()
+        .position(|c| *c == t)
+        .ok_or_else(|| format!("Colour code: one of {}", DMR_CC_CHOICES.join(", ")))?;
+    s.dmr_cc = i as u8;
+    Ok(())
+}
+
+fn set_dmr_ts(s: &mut Settings, v: &str) -> Result<(), String> {
+    let t = v.trim();
+    let i = DMR_TS_CHOICES
+        .iter()
+        .position(|c| *c == t)
+        .ok_or_else(|| format!("Timeslot: one of {}", DMR_TS_CHOICES.join(", ")))?;
+    s.dmr_ts = i as u8 + 1;
+    Ok(())
+}
+
+/// DMR-1 / D26: the default talkgroup, 1 to 24 bits.
+fn set_dmr_tg(s: &mut Settings, v: &str) -> Result<(), String> {
+    s.dmr_tg = digital_number("Talkgroup", v, 1, 0x00FF_FFFF)?;
+    Ok(())
+}
+
+const DIGITAL: [DigitalField; 5] = [
+    DigitalField {
+        id: "digital.m17_dst",
+        name: "M17 destination",
+        help: "The callsign messages go to on M17 (or empty for none).",
+        kind: Kind::Text,
+        choices: &[],
+        hint: "Capitals, digits and /; up to 10",
+        get: get_m17,
+        set: set_m17,
+    },
+    DigitalField {
+        id: "digital.dmr_id",
+        name: "DMR ID",
+        help: "Your DMR subscriber ID, sent as the source; 24 bits, 0 for none.",
+        kind: Kind::Text,
+        choices: &[],
+        hint: "0 to 16777215",
+        get: get_dmr_id,
+        set: set_dmr_id,
+    },
+    DigitalField {
+        id: "digital.dmr_cc",
+        name: "Colour code",
+        help: "The DMR colour code the channel works, 0-15.",
+        kind: Kind::Pick,
+        choices: &DMR_CC_CHOICES,
+        hint: "",
+        get: get_dmr_cc,
+        set: set_dmr_cc,
+    },
+    DigitalField {
+        id: "digital.dmr_ts",
+        name: "Timeslot",
+        help: "The DMR timeslot the channel works, 1 or 2.",
+        kind: Kind::Pick,
+        choices: &DMR_TS_CHOICES,
+        hint: "",
+        get: get_dmr_ts,
+        set: set_dmr_ts,
+    },
+    DigitalField {
+        id: "digital.dmr_tg",
+        name: "Default talkgroup",
+        help: "The DMR talkgroup called when a channel has no entry of its own; 24 bits.",
+        kind: Kind::Text,
+        choices: &[],
+        hint: "1 to 16777215",
+        get: get_dmr_tg,
+        set: set_dmr_tg,
+    },
+];
+
+fn digital_field(id: &str) -> Option<&'static DigitalField> {
+    DIGITAL.iter().find(|f| f.id == id)
+}
+
+impl DigitalField {
+    fn item(&self, s: &Settings) -> Item {
+        let value = (self.get)(s);
+        Item {
+            id: self.id.into(),
+            path: String::new(),
+            name: self.name.into(),
+            sub: String::new(),
+            help: self.help.into(),
+            changed: value != (self.get)(&Settings::DEFAULT),
+            value,
+            kind: self.kind,
+            choices: if self.kind == Kind::Pick { self.choices.iter().map(|c| (*c).into()).collect() } else { Vec::new() },
+            hint: self.hint.into(),
+            note: String::new(),
+        }
+    }
+}
+
+/// The Digital settings group: M17's destination and the DMR defaults (D26, DMR-1), stored in the settings record
+/// as the callsign is.
+fn digital_group(s: &Settings) -> GroupView {
+    GroupView {
+        path: "digital".into(),
+        name: "Digital".into(),
+        items: DIGITAL.iter().map(|f| f.item(s)).collect(),
+        note: "DMR and M17 defaults. Per-channel DMR settings are on Digital › DMR channels; DMR contacts and talkgroups on Digital › DMR contacts.".into(),
+    }
+}
+
+/// One digital setting changed: the new settings, or why the radio wouldn't take it. None when `id` isn't one.
+fn digital_set(s: &Settings, id: &str, value: &str) -> Option<Result<Settings, String>> {
+    let f = digital_field(id)?;
+    Some((|| {
+        let mut n = *s;
+        (f.set)(&mut n, value)?;
+        n.sanitize();
+        Ok(n)
+    })())
+}
 /// The owner card (SETUP-11): entered on the radio in setup, then edited here.
 const OWNER: [TextField; 3] = [
     TextField {
@@ -1123,6 +1325,7 @@ pub fn view(rec: &[u8], ex: &Extras) -> View {
     }
     groups.push(crate::crossband::group(&s)); // not in the menu tree: its start page's (MENU 0 3 4)
     groups.push(crate::acars_own::group(ex)); // ACARS-3.2: their own record (LINK-74), not the menu tree's
+    groups.push(digital_group(&s)); // D26, DMR-1: the digital modes' settings in the record, set here
     groups.push(GroupView {
         path: "owner".into(),
         name: "Owner card".into(),
@@ -1143,6 +1346,9 @@ pub fn set(rec: &[u8], ex: &Extras, id: &str, value: &str) -> Result<(Vec<u8>, E
     }
     if let Some(r) = crate::acars_own::set(ex, id, value) {
         return r.map(|n| (rec.to_vec(), n));
+    }
+    if let Some(r) = digital_set(&s, id, value) {
+        return r.map(|n| (record_of(&n), ex.clone()));
     }
     if let Some(f) = text_field(id) {
         let v = f.check(value)?;
@@ -1729,6 +1935,7 @@ mod tests {
                 "System",
                 "Crossband repeater",
                 "ACARS frequencies",
+                "Digital",
                 "Owner card"
             ]
         );
@@ -1863,6 +2070,79 @@ mod tests {
         let new = set(&rec, "0 8 8 3", "180\u{b0}").unwrap();
         assert_eq!(settings_of(&new).tail_phase, 2);
         assert_eq!(item(&view(&new), "0 8 8 3").value, "180\u{b0}");
+    }
+
+    /// D26, DMR-1: the Digital group: M17's destination and the DMR defaults in the settings record, with the
+    /// radio's ranges and the callsign rules; they mutate `Settings` and round-trip through `Persist`.
+    #[test]
+    fn digital_settings_group_and_checks() {
+        let rec = record_of(&Settings::DEFAULT);
+        let v = view(&rec);
+        let g = v.groups.iter().find(|g| g.name == "Digital").expect("the Digital group");
+        let ids: Vec<&str> = g.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["digital.m17_dst", "digital.dmr_id", "digital.dmr_cc", "digital.dmr_ts", "digital.dmr_tg"]);
+        let vals: Vec<&str> = g.items.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(vals, ["", "0", "1", "1", "1"]);
+        assert!(g.items.iter().all(|i| !i.changed));
+        let cc = item(&v, "digital.dmr_cc");
+        assert_eq!(cc.kind, Kind::Pick);
+        assert_eq!(cc.choices.len(), 16);
+        assert_eq!((cc.choices.first().unwrap().as_str(), cc.choices.last().unwrap().as_str()), ("0", "15"));
+        let ts = item(&v, "digital.dmr_ts");
+        assert_eq!((ts.kind, ts.choices.clone()), (Kind::Pick, vec!["1".to_string(), "2".to_string()]));
+        assert_eq!(item(&v, "digital.m17_dst").kind, Kind::Text);
+        assert_eq!(item(&v, "digital.dmr_id").kind, Kind::Text);
+        assert_eq!(item(&v, "digital.dmr_tg").kind, Kind::Text);
+
+        // Each changed through `set`, on Settings and back through the record's bytes.
+        let new = set(&rec, "digital.m17_dst", "ve7abc").unwrap();
+        assert_eq!(settings_of(&new).m17_dst.as_bytes(), b"VE7ABC");
+        assert_eq!(item(&view(&new), "digital.m17_dst").value, "VE7ABC");
+        assert!(item(&view(&new), "digital.m17_dst").changed);
+        assert!(set(&rec, "digital.m17_dst", "W1AW-7").is_err());
+        assert!(set(&rec, "digital.m17_dst", "12345678901").is_err());
+        assert!(set(&rec, "digital.m17_dst", "W1AW/7").is_ok());
+        assert_eq!(settings_of(&set(&rec, "digital.m17_dst", "").unwrap()).m17_dst.as_bytes(), b"");
+
+        let new = set(&rec, "digital.dmr_id", "1234567").unwrap();
+        assert_eq!(settings_of(&new).dmr_id, 1_234_567);
+        assert_eq!(item(&view(&new), "digital.dmr_id").value, "1234567");
+        assert_eq!(settings_of(&set(&rec, "digital.dmr_id", "16777215").unwrap()).dmr_id, 0x00FF_FFFF);
+        assert_eq!(settings_of(&set(&rec, "digital.dmr_id", "").unwrap()).dmr_id, 0);
+        assert!(set(&rec, "digital.dmr_id", "16777216").is_err());
+        assert!(set(&rec, "digital.dmr_id", "-1").is_err());
+        assert!(set(&rec, "digital.dmr_id", "abc").is_err());
+
+        let new = set(&rec, "digital.dmr_cc", "12").unwrap();
+        assert_eq!(settings_of(&new).dmr_cc, 12);
+        assert_eq!(settings_of(&set(&rec, "digital.dmr_cc", "0").unwrap()).dmr_cc, 0);
+        assert_eq!(settings_of(&set(&rec, "digital.dmr_cc", "15").unwrap()).dmr_cc, 15);
+        assert!(set(&rec, "digital.dmr_cc", "16").is_err());
+        assert!(set(&rec, "digital.dmr_cc", "x").is_err());
+
+        let new = set(&rec, "digital.dmr_ts", "2").unwrap();
+        assert_eq!(settings_of(&new).dmr_ts, 2);
+        assert_eq!(settings_of(&set(&new, "digital.dmr_ts", "1").unwrap()).dmr_ts, 1);
+        assert!(set(&rec, "digital.dmr_ts", "0").is_err());
+        assert!(set(&rec, "digital.dmr_ts", "3").is_err());
+
+        let new = set(&rec, "digital.dmr_tg", "91").unwrap();
+        assert_eq!(settings_of(&new).dmr_tg, 91);
+        assert_eq!(settings_of(&set(&rec, "digital.dmr_tg", "16777215").unwrap()).dmr_tg, 0x00FF_FFFF);
+        assert!(set(&rec, "digital.dmr_tg", "0").is_err());
+        assert!(set(&rec, "digital.dmr_tg", "16777216").is_err());
+        assert!(set(&rec, "digital.dmr_tg", "").is_err());
+        assert!(set(&rec, "digital.dmr_tg", "x").is_err());
+
+        // A change shows in the diff as the Digital group's own row.
+        let d = diff(&rec, &new);
+        let c = d.iter().find(|c| c.id == "digital.dmr_tg").expect("digital.dmr_tg in the diff");
+        assert_eq!((c.group.as_str(), c.name.as_str(), c.from.as_str(), c.to.as_str()), ("Digital", "Default talkgroup", "1", "91"));
+        // The record itself carries the fields, and the plan dry run accepts them.
+        let p = plan(&rec, &new);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(p.changes.len(), 1);
+        assert_eq!(record_of(&settings_of(&new)), new);
     }
 
     /// A changed setting survives the write through ferrite's link session and reads back; the plan finds no
@@ -2023,7 +2303,7 @@ mod tests {
         let extra: Vec<&String> = console.keys().filter(|id| !radio_list.contains_key(*id)).collect();
         assert_eq!(
             extra,
-            ["0 4 5 2", "0 5 5 5", "0 6 9", "0 7 4 7", "0 8 6 1", "0 8 8 4", "0 8 8 6", "0 8 8 7", "0 9 3 1", "0 9 3 2", "0 9 3 3", "0 9 4", "reply.delay", "reply.text", "reply.to", "retries", "sb.angle", "sb.fast_rate", "sb.fast_speed", "sb.slope", "sb.slow_rate", "sb.slow_speed", "sb.time"],
+            ["0 3 10", "0 3 9", "0 4 5 2", "0 5 5 5", "0 6 9", "0 7 4 7", "0 8 6 1", "0 8 8 4", "0 8 8 6", "0 8 8 7", "0 9 3 1", "0 9 3 2", "0 9 3 3", "0 9 4", "reply.delay", "reply.text", "reply.to", "retries", "sb.angle", "sb.fast_rate", "sb.fast_speed", "sb.slope", "sb.slow_rate", "sb.slow_speed", "sb.time"],
             "rows Console shows that aren't in the radio's settings list"
         );
         // Editable in Console exactly when the radio takes a change over the link: another of its choices (or the

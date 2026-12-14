@@ -134,6 +134,56 @@
         </select>
       </label>
     </div>
+    {#if c.mode.toUpperCase() === "DMR"}
+      <div class="dmr" data-dmr-entry>
+        <div class="two">
+          <label>
+            <span>DMR colour code</span>
+            <select
+              value={c.dmr?.cc ?? 1}
+              onchange={(e) => set("dmr", { cc: Number(e.currentTarget.value), ts: c.dmr?.ts ?? 1, tg: c.dmr?.tg ?? 1 })}
+              aria-label="Channel DMR colour code"
+            >
+              {#each Array.from({ length: 16 }, (_, n) => n) as n (n)}<option value={n}>{n}</option>{/each}
+            </select>
+          </label>
+          <label>
+            <span>DMR timeslot</span>
+            <select
+              value={c.dmr?.ts ?? 1}
+              onchange={(e) => set("dmr", { cc: c.dmr?.cc ?? 1, ts: Number(e.currentTarget.value), tg: c.dmr?.tg ?? 1 })}
+              aria-label="Channel DMR timeslot"
+            >
+              <option value={1}>1</option>
+              <option value={2}>2</option>
+            </select>
+          </label>
+        </div>
+        <div class="two">
+          <label>
+            <span>DMR talkgroup</span>
+            <input
+              class="mono"
+              inputmode="numeric"
+              value={c.dmr?.tg ?? 1}
+              onchange={(e) => {
+                const v = Number(e.currentTarget.value.trim());
+                const tg = Number.isFinite(v) && v >= 0 && v <= 0xffffffff ? Math.trunc(v) : 0;
+                set("dmr", { cc: c.dmr?.cc ?? 1, ts: c.dmr?.ts ?? 1, tg });
+              }}
+              aria-label="Channel DMR talkgroup"
+              title="Talkgroup 1 to 16777215, saved in the DMR channel table (what 18) for this channel"
+            />
+          </label>
+          <div class="dmr-clear">
+            <button class="btn sm" disabled={!c.dmr} onclick={() => set("dmr", undefined)} aria-label="Clear DMR entry">Use defaults</button>
+          </div>
+        </div>
+        <small class="sub">
+          {#if c.dmr}This channel's own DMR entry (CC {c.dmr.cc}, TS {c.dmr.ts}, TG {c.dmr.tg}).{:else}No DMR entry: the radio's DMR defaults apply (Radio Settings › Digital).{/if}
+        </small>
+      </div>
+    {/if}
     <div class="two">
       <label>
         <span>Step</span>

@@ -7,7 +7,10 @@
 //! ([`crate::radioside`]).
 
 use crate::aprs::Rd;
-use ferrite_core::link::{QUICK_OWN, WAYPOINT_LEN};
+use ferrite_app::dmr::{dmr_ch_decode, dmr_ch_encode, DmrChannel as CoreDmrChannel, DMR_TG_MAX};
+use ferrite_core::link::{
+    QUICK_OWN, WAYPOINT_LEN, DMR_CHANNELS_MAX, DMR_CHAN_LEN, DMR_CONTACTS_MAX, DMR_CONTACT_LEN,
+};
 use serde::{Deserialize, Serialize};
 
 pub use ferrite_core::link::ADD as WAYPOINT_ADD;
@@ -131,6 +134,114 @@ pub fn check_pager(n: &PagerName) -> Option<String> {
     reason(s, &rest)
 }
 
+/// DMR-1: the most DMR channel entries (channel numbers 0-4031).
+pub const DMR_CHANNEL_COUNT: u16 = DMR_CHANNELS_MAX;
+/// DMR-1: the most DMR contacts and talkgroups.
+pub const DMR_CONTACT_COUNT: u16 = DMR_CONTACTS_MAX;
+/// DMR-1: the largest colour code (0-15).
+pub const DMR_CC_MAX: u8 = 15;
+/// DMR-1: the largest 24-bit talkgroup or contact ID.
+pub const DMR_ID_MAX: u32 = 0x00FF_FFFF;
+/// DMR-1: the contact kinds, in the record's order (0 private, 1 talkgroup).
+pub const DMR_KINDS: [&str; 2] = ["private", "talkgroup"];
+
+/// A DMR channel's table entry (chapter 28b, DMR-1): the channel number (0-4031, matching a channel record's
+/// number), colour code (0-15), timeslot (1-2) and talkgroup (1-16777215).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmrChannel {
+    pub num: u16,
+    pub cc: u8,
+    pub ts: u8,
+    pub tg: u32,
+}
+
+/// A DMR contact or talkgroup (DMR-1): its kind (0 private, 1 talkgroup), 24-bit ID and name (1-16 printable
+/// ASCII characters).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmrContact {
+    pub kind: u8,
+    pub id: u32,
+    pub name: String,
+}
+
+/// DMR-1: a channel's DMR entry record, built with ferrite's own `dmr_ch_encode`; None clears the entry (an empty
+/// record, the channel then uses the radio's defaults). The record's channel number is the index it is written at.
+pub fn dmr_channel_record(c: Option<&DmrChannel>) -> Vec<u8> {
+    let Some(c) = c else { return Vec::new() };
+    let core = CoreDmrChannel { num: c.num, cc: c.cc, ts: c.ts, tg: c.tg };
+    dmr_ch_encode(&core).to_vec()
+}
+
+/// DMR-1: a DMR channel entry from a `READ_MANY` record, decoded with ferrite's own `dmr_ch_decode`; None if the
+/// record isn't [`DMR_CHAN_LEN`] bytes.
+pub fn dmr_channel_from_record(rec: &[u8]) -> Option<DmrChannel> {
+    let b: &[u8; DMR_CHAN_LEN] = rec.try_into().ok()?;
+    let c = dmr_ch_decode(b);
+    Some(DmrChannel { num: c.num, cc: c.cc, ts: c.ts, tg: c.tg })
+}
+
+/// DMR-1: a DMR contact or talkgroup record: kind, 24-bit ID little-endian (three bytes), name zero-padded to 16
+/// bytes; None clears it (an empty record). A name longer than 16 bytes is cut here (the check refuses it first).
+pub fn dmr_contact_record(c: Option<&DmrContact>) -> Vec<u8> {
+    let Some(c) = c else { return Vec::new() };
+    let mut r = vec![0u8; DMR_CONTACT_LEN];
+    r[0] = c.kind;
+    r[1..4].copy_from_slice(&(c.id & DMR_ID_MAX).to_le_bytes()[..3]);
+    let n = c.name.as_bytes();
+    let k = n.len().min(DMR_CONTACT_LEN - 4);
+    r[4..4 + k].copy_from_slice(&n[..k]);
+    r
+}
+
+/// DMR-1: a DMR contact or talkgroup from a `READ_MANY` record; None if the record isn't [`DMR_CONTACT_LEN`] bytes.
+pub fn dmr_contact_from_record(rec: &[u8]) -> Option<DmrContact> {
+    if rec.len() != DMR_CONTACT_LEN {
+        return None;
+    }
+    let n = rec[4..].iter().position(|&c| c == 0).unwrap_or(DMR_CONTACT_LEN - 4);
+    Some(DmrContact {
+        kind: rec[0],
+        id: u32::from_le_bytes([rec[1], rec[2], rec[3], 0]),
+        name: String::from_utf8_lossy(&rec[4..4 + n]).into_owned(),
+    })
+}
+
+/// DMR-1: why the radio would refuse this channel entry (its ranges, and ferrite's own link session), or None.
+pub fn check_dmr_channel(c: &DmrChannel) -> Option<String> {
+    if c.num >= DMR_CHANNELS_MAX {
+        return Some(format!("channel: 0 to {}", DMR_CHANNELS_MAX - 1));
+    }
+    if c.cc > DMR_CC_MAX {
+        return Some(format!("colour code: 0 to {DMR_CC_MAX}"));
+    }
+    if !(1..=2).contains(&c.ts) {
+        return Some("timeslot: 1 or 2".into());
+    }
+    if c.tg == 0 || c.tg > DMR_TG_MAX {
+        return Some(format!("talkgroup: 1 to {DMR_TG_MAX}"));
+    }
+    let (s, rest) = crate::radioside::RadioSide::new().write_one(
+        ferrite_core::link::what::DMR_CHANNEL,
+        c.num,
+        &dmr_channel_record(Some(c)),
+    );
+    reason(s, &rest)
+}
+
+/// DMR-1: why the radio would refuse this contact or talkgroup, or None. The checks are the radio's own
+/// (`ferrite_app::dmr::DmrContact::check`) and its link session.
+pub fn check_dmr_contact(c: &DmrContact) -> Option<String> {
+    if let Err(why) = ferrite_app::dmr::DmrContact::check(c.kind, c.id, c.name.as_bytes()) {
+        return Some(why.into());
+    }
+    let (s, rest) = crate::radioside::RadioSide::new().write_one(
+        ferrite_core::link::what::DMR_CONTACT,
+        0,
+        &dmr_contact_record(Some(c)),
+    );
+    reason(s, &rest)
+}
+
 /// LINK-56: a DTMF memory's record: the symbols (a length, then the text), then the name; None clears the memory
 /// and its name (an empty record).
 pub fn dtmf_record(m: Option<&DtmfMemory>) -> Vec<u8> {
@@ -235,12 +346,16 @@ mod tests {
     use ferrite_core::link::{event as ev, msg, what, Status};
 
     fn all(r: &mut RadioSide, w: u8) -> Vec<(u16, Vec<u8>)> {
+        all_to(r, w, 4000)
+    }
+
+    fn all_to(r: &mut RadioSide, w: u8, end: u16) -> Vec<(u16, Vec<u8>)> {
         let mut got = Vec::new();
         let mut first = 0u16;
         loop {
             let mut p = vec![w];
             p.extend(first.to_le_bytes());
-            p.extend(4000u16.to_le_bytes());
+            p.extend(end.to_le_bytes());
             let (s, rest) = r.ask(msg::READ_MANY, &p);
             assert_eq!(s, 0);
             let (next, recs) = parse_many(&rest).unwrap();
@@ -367,6 +482,88 @@ mod tests {
         assert!(String::from_utf8_lossy(&why).contains("symbols"));
         assert_eq!(write_many(&mut r, what::DTMF, &[(4, dtmf_record(None))]).0, 0);
         assert!(all(&mut r, what::DTMF).is_empty());
+    }
+
+    /// DMR-1: the channel table's records are ten bytes with ferrite's encoding; written and read back through
+    /// ferrite's own link session, updated, cleared with an empty record, and a record whose channel number isn't
+    /// its index refused.
+    #[test]
+    fn dmr_channel_through_ferrites_link() {
+        let c = DmrChannel { num: 11, cc: 7, ts: 2, tg: 91 };
+        let rec = dmr_channel_record(Some(&c));
+        assert_eq!(rec.len(), DMR_CHAN_LEN);
+        assert_eq!(rec, dmr_ch_encode(&CoreDmrChannel { num: 11, cc: 7, ts: 2, tg: 91 }));
+        assert_eq!(dmr_channel_from_record(&rec), Some(c));
+        assert_eq!(dmr_channel_record(None), Vec::<u8>::new());
+        assert_eq!(dmr_channel_from_record(&[0; 9]), None);
+
+        assert_eq!(check_dmr_channel(&c), None);
+        assert!(check_dmr_channel(&DmrChannel { num: DMR_CHANNEL_COUNT, ..c }).unwrap().contains("channel"));
+        assert!(check_dmr_channel(&DmrChannel { cc: 16, ..c }).unwrap().contains("colour"));
+        assert!(check_dmr_channel(&DmrChannel { ts: 3, ..c }).unwrap().contains("timeslot"));
+        assert!(check_dmr_channel(&DmrChannel { tg: 0, ..c }).unwrap().contains("talkgroup"));
+        assert!(check_dmr_channel(&DmrChannel { tg: DMR_ID_MAX + 1, ..c }).unwrap().contains("talkgroup"));
+
+        let mut r = RadioSide::new();
+        assert!(all_to(&mut r, what::DMR_CHANNEL, DMR_CHANNEL_COUNT).is_empty());
+        assert_eq!(write_many(&mut r, what::DMR_CHANNEL, &[(11, rec.clone())]), (0, vec![1]));
+        let back = all_to(&mut r, what::DMR_CHANNEL, DMR_CHANNEL_COUNT);
+        assert_eq!(back.len(), 1);
+        assert_eq!((back[0].0, dmr_channel_from_record(&back[0].1)), (11, Some(c)));
+        let c2 = DmrChannel { num: 11, cc: 3, ts: 1, tg: 4242 };
+        assert_eq!(write_many(&mut r, what::DMR_CHANNEL, &[(11, dmr_channel_record(Some(&c2)))]).0, 0);
+        let back = all_to(&mut r, what::DMR_CHANNEL, DMR_CHANNEL_COUNT);
+        assert_eq!((back[0].0, dmr_channel_from_record(&back[0].1)), (11, Some(c2)));
+        // The record's channel number must be the index it is written at.
+        let (s, why) = write_many(&mut r, what::DMR_CHANNEL, &[(12, rec)]);
+        assert_eq!(s, Status::Invalid as u8);
+        assert!(!why.is_empty(), "the radio says why");
+        assert_eq!(write_many(&mut r, what::DMR_CHANNEL, &[(11, dmr_channel_record(None))]).0, 0);
+        assert!(all_to(&mut r, what::DMR_CHANNEL, DMR_CHANNEL_COUNT).is_empty());
+    }
+
+    /// DMR-1: contact and talkgroup records are twenty bytes (kind, 24-bit ID little-endian, 16-byte name); written
+    /// and read back through ferrite's session, updated, cleared, and bad ones refused with ferrite's reason.
+    #[test]
+    fn dmr_contact_through_ferrites_link() {
+        let c = DmrContact { kind: 1, id: 0x00AB_CDEF, name: "TG 9".into() };
+        let rec = dmr_contact_record(Some(&c));
+        assert_eq!(rec.len(), DMR_CONTACT_LEN);
+        assert_eq!(&rec[..1], [1]);
+        assert_eq!(&rec[1..4], [0xEF, 0xCD, 0xAB]);
+        assert_eq!(&rec[4..8], b"TG 9");
+        assert_eq!(&rec[8..], &[0; 12]);
+        assert_eq!(dmr_contact_from_record(&rec), Some(c.clone()));
+        assert_eq!(dmr_contact_record(None), Vec::<u8>::new());
+        assert_eq!(dmr_contact_from_record(&[0; 19]), None);
+        let full = DmrContact { kind: 0, id: 123, name: "ABCDEFGHIJKLMNOP".into() };
+        assert_eq!(dmr_contact_from_record(&dmr_contact_record(Some(&full))), Some(full));
+
+        assert_eq!(check_dmr_contact(&c), None);
+        assert!(check_dmr_contact(&DmrContact { kind: 2, ..c.clone() }).unwrap().contains("kind"));
+        assert!(check_dmr_contact(&DmrContact { id: DMR_ID_MAX + 1, ..c.clone() }).unwrap().contains("id"));
+        assert!(check_dmr_contact(&DmrContact { name: String::new(), ..c.clone() }).unwrap().contains("name"));
+        assert!(check_dmr_contact(&DmrContact { name: "x".repeat(17), ..c.clone() }).unwrap().contains("name"));
+        assert!(check_dmr_contact(&DmrContact { name: "a\u{7f}b".into(), ..c.clone() }).unwrap().contains("name"));
+
+        let mut r = RadioSide::new();
+        assert!(all_to(&mut r, what::DMR_CONTACT, DMR_CONTACT_COUNT).is_empty());
+        assert_eq!(write_many(&mut r, what::DMR_CONTACT, &[(2, rec.clone())]), (0, vec![1]));
+        let back = all_to(&mut r, what::DMR_CONTACT, DMR_CONTACT_COUNT);
+        assert_eq!(back.len(), 1);
+        assert_eq!((back[0].0, dmr_contact_from_record(&back[0].1)), (2, Some(c.clone())));
+        let priv_c = DmrContact { kind: 0, id: 123_456, name: "Alice".into() };
+        assert_eq!(write_many(&mut r, what::DMR_CONTACT, &[(2, dmr_contact_record(Some(&priv_c)))]).0, 0);
+        let back = all_to(&mut r, what::DMR_CONTACT, DMR_CONTACT_COUNT);
+        assert_eq!((back[0].0, dmr_contact_from_record(&back[0].1)), (2, Some(priv_c)));
+        // The radio's own checks refuse what the record can't carry.
+        for bad in [DmrContact { kind: 2, ..c.clone() }, DmrContact { name: String::new(), ..c.clone() }] {
+            let (s, why) = write_many(&mut r, what::DMR_CONTACT, &[(3, dmr_contact_record(Some(&bad)))]);
+            assert_eq!(s, Status::Invalid as u8);
+            assert!(!why.is_empty(), "the radio says why");
+        }
+        assert_eq!(write_many(&mut r, what::DMR_CONTACT, &[(2, dmr_contact_record(None))]).0, 0);
+        assert!(all_to(&mut r, what::DMR_CONTACT, DMR_CONTACT_COUNT).is_empty());
     }
 
     /// The editors' checks are ferrite's: a quick message APRS can't carry, a waypoint without a name or off the

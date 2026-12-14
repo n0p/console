@@ -35,6 +35,8 @@
   import AprsQuick from "./lib/pages/AprsQuick.svelte";
   import AprsWaypoints from "./lib/pages/AprsWaypoints.svelte";
   import DtmfMemories from "./lib/pages/DtmfMemories.svelte";
+  import DmrChannels from "./lib/pages/DmrChannels.svelte";
+  import DmrContacts from "./lib/pages/DmrContacts.svelte";
   import Satellites from "./lib/pages/Satellites.svelte";
   import Pictures from "./lib/pages/Pictures.svelte";
   import Pager from "./lib/pages/Pager.svelte";
@@ -62,6 +64,14 @@
       tabs: [
         { id: "settings", name: "Settings" },
         { id: "settings-dtmf", name: "DTMF memories" },
+      ],
+    },
+    {
+      id: "digital",
+      name: "Digital",
+      tabs: [
+        { id: "digital-dmr-channels", name: "DMR channels" },
+        { id: "digital-dmr-contacts", name: "DMR contacts" },
       ],
     },
     {
@@ -157,7 +167,17 @@
   (window as unknown as { ferrite: unknown }).ferrite = { radio, channels, library, settings, firmware, install, aprs, aprsSettings, activity, contacts, lists, migrate, satellites, debugLines, devOpts };
   /** The sidebar's "N unwritten": the edits each section holds that aren't on the radio yet. */
   const unwritten = (id: string) =>
-    id === "channels" ? channels.pending : id === "settings" ? settings.dirty.size + lists.dtmf.pending : id === "aprs" ? lists.quick.pending + lists.waypoints.pending : id === "decoders" ? lists.pager.pending : 0;
+    id === "channels"
+      ? channels.pending
+      : id === "settings"
+        ? settings.dirty.size + lists.dtmf.pending
+        : id === "digital"
+          ? lists.dmrChannels.pending + lists.dmrContacts.pending
+          : id === "aprs"
+            ? lists.quick.pending + lists.waypoints.pending
+            : id === "decoders"
+              ? lists.pager.pending
+              : 0;
   if (DEV_TOOLS && params.has("demo")) {
     void radio.connect("demo").then(async () => {
       for (const k of (params.get("press") ?? "").split(",").filter(Boolean)) {
@@ -275,6 +295,10 @@
         <AprsWaypoints />
       {:else if page === "settings-dtmf"}
         <DtmfMemories />
+      {:else if page === "digital-dmr-channels"}
+        <DmrChannels />
+      {:else if page === "digital-dmr-contacts"}
+        <DmrContacts />
       {:else if page === "satellites"}
         <Satellites />
       {:else if page === "sstv"}

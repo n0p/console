@@ -88,14 +88,14 @@ export type Protocol = {
   msg: Record<"HELLO" | "INFO" | "AUTH" | "READ" | "WRITE" | "DELETE" | "BEGIN" | "END" | "SLOT" | "BAUD" | "REBOOT" | "KEY" | "CMD" | "MORE" | "UI" | "READ_MANY" | "WRITE_MANY" | "USED" | "LOG_READ" | "SUBSCRIBE" | "EVENT" | "HEARD" | "MSGS" | "MSG_SEND" | "MSG_STOP" | "MSG_DELETE" | "MSG_READ" | "AUDIO" | "AUDIO_DATA" | "DATA_READ" | "DATA_WRITE" | "CLOCK" | "STATE" | "TUNE" | "BEACON" | "SSB_WRITE", number>;
   /** LINK-59: `DATA_READ`'s ops and its most bytes, and the erase unit. */
   data: { READ: number; CRC: number; READ_MAX: number; SECTOR: number };
-  what: Record<"SETTINGS" | "CHANNEL" | "ZONE" | "PRESET" | "APRS" | "POSITION" | "QUICK" | "WAYPOINT" | "DTMF" | "PRESET_SKIPS" | "SAT" | "SAT_INFO" | "RADIO" | "ACARS_OWN" | "PAGER_NAME", number>;
+  what: Record<"SETTINGS" | "CHANNEL" | "ZONE" | "PRESET" | "APRS" | "POSITION" | "QUICK" | "WAYPOINT" | "DTMF" | "PRESET_SKIPS" | "SAT" | "SAT_INFO" | "RADIO" | "ACARS_OWN" | "PAGER_NAME" | "DMR_CHANNEL" | "DMR_CONTACT", number>;
   /** The link protocol this Console speaks (decision 385: 1 until Ferrite 0.9; a radio on another is only updated). */
   protocol: number;
   /** LINK-35.2: HELLO's capability bits (only what differs by build or session). */
   caps: Record<"LZ" | "AUDIO" | "LINE_CMDS", number>;
   /** What the radio holds (layout 3, decision 333): 4,000 channels, 512 zones, 256 channels a zone, 1,016 contacts,
    *  2,032 waypoints. */
-  limits: { channels: number; zones: number; zoneCap: number; contacts: number; waypoints: number; sats: number };
+  limits: { channels: number; zones: number; zoneCap: number; contacts: number; waypoints: number; sats: number; dmrChannels: number; dmrContacts: number };
   /** LINK-55: the index a new waypoint is written at (it becomes the newest). */
   waypointAdd: number;
   /** LINK-63: WRITE_MANY of `what::SAT` with length 0 at this index clears every satellite. */
@@ -173,6 +173,8 @@ export type Channel = {
   keep: number;
   /** CHAN-2, LINK-53: where the channel is, [lat, lon] in degrees (1e-7 at most); absent when it has none. */
   pos?: [number, number];
+  /** DMR-1: the channel's DMR table entry (CC 0-15, TS 1-2, TG 1-16777215); absent when the radio's defaults apply. */
+  dmr?: { cc: number; ts: number; tg: number };
 };
 export type Zone = {
   number: number;
@@ -201,6 +203,10 @@ export type Choices = {
   maxZones: number;
   /** CHAN-35: the most channels a zone holds (256). */
   zoneCap: number;
+  /** DMR-1: the DMR channel entries and contacts limits, and the contact kinds. */
+  dmrChannels: number;
+  dmrContacts: number;
+  dmrKinds: string[];
 };
 export type Field = { field: string; from: string; to: string };
 export type Change = { what: "zone" | "channel" | "preset"; number: number; kind: "added" | "changed" | "deleted"; name: string; fields: Field[] };
@@ -210,7 +216,7 @@ export type PlanOp = { kind: "write" | "delete"; what: "zone" | "channel" | "pre
 /** A channel's number changing (console#55, #104). */
 export type Move = { from: number; to: number };
 /** `moves`: the channels that only change number (a renumber, insert or move), for the write dialog. */
-export type Plan = { changes: Change[]; begin: number[]; ops: PlanOp[]; problems: Problem[]; positions: number[]; moves: Move[] };
+export type Plan = { changes: Change[]; begin: number[]; ops: PlanOp[]; problems: Problem[]; positions: number[]; dmr: number[]; moves: Move[] };
 export type ChirpImport = { channels: Channel[]; notes: string[]; skipped: number };
 
 const js = JSON.stringify;
@@ -325,6 +331,20 @@ export type PagerName = { capcode: number; name: string };
 export const pagerRecord = (n: PagerName | null): Uint8Array => wasm.pager_record(js(n));
 export const pagerFromRecord = (rec: Uint8Array): PagerName | null => parsed(wasm.pager_from_record(rec));
 export const pagerCheck = (n: PagerName): string | undefined => wasm.pager_check(js(n)) ?? undefined;
+/** DMR-1: a DMR channel table entry, by the channel number (0-4031 = channel 1's number minus one). */
+export type DmrChannel = { num: number; cc: number; ts: number; tg: number };
+/** DMR-1: a DMR contact or talkgroup: kind 0 private, 1 talkgroup; a 24-bit ID; a name of 1-16 characters. */
+export type DmrContact = { kind: number; id: number; name: string };
+export type DmrChoices = { cc: string[]; ts: string[]; kinds: string[]; channels: number; contacts: number; idMax: number };
+export const dmrChoices = (): DmrChoices => JSON.parse(wasm.dmr_choices());
+/** `null` clears the channel's entry (the radio's DMR defaults apply). */
+export const dmrChannelRecord = (c: DmrChannel | null): Uint8Array => wasm.dmr_channel_record(js(c));
+export const dmrChannelFromRecord = (rec: Uint8Array): DmrChannel | null => parsed(wasm.dmr_channel_from_record(rec));
+export const dmrChannelCheck = (c: DmrChannel): string | undefined => wasm.dmr_channel_check(js(c)) ?? undefined;
+/** `null` clears the contact's place. */
+export const dmrContactRecord = (c: DmrContact | null): Uint8Array => wasm.dmr_contact_record(js(c));
+export const dmrContactFromRecord = (rec: Uint8Array): DmrContact | null => parsed(wasm.dmr_contact_from_record(rec));
+export const dmrContactCheck = (c: DmrContact): string | undefined => wasm.dmr_contact_check(js(c)) ?? undefined;
 // Satellite mode (LINK-63 – LINK-65, SAT-2, SAT-18, SAT-21): core/src/sats.rs and wmm.rs.
 
 /** A transponder as the lists show it: Hz; tones as text ("" none); kind Voice, APRS or Beacon. */

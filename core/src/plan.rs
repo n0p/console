@@ -125,6 +125,9 @@ pub struct Plan {
     /// LINK-53: the channels (as the radio numbers them, 1-1000) whose position changes, set or cleared after the
     /// ops; their diff is the `position` field in `changes`.
     pub positions: Vec<u16>,
+    /// DMR-1: the channels (as the radio numbers them, 1-4000) whose DMR table entry changes, set or cleared after
+    /// the records by `WRITE_MANY` of `what::DMR_CHANNEL`; their diff is the `dmr` field in `changes`.
+    pub dmr: Vec<u16>,
     /// The channels that only change number (a renumber, an insert, a move: console#55, #104), for the write dialog:
     /// each is still a write at its new number (and a delete at its old one when nothing takes that).
     pub moves: Vec<crate::arrange::Move>,
@@ -164,11 +167,11 @@ pub fn plan(base: &Set, want: &Set) -> Plan {
         (Ok(b), Ok(w)) => (b, w),
         (Err(p), _) => {
             problems.push(Problem { error: format!("the radio's own set: {}", p.error), ..p });
-            return Plan { changes, begin: begin_payload(0), ops, problems, positions: Vec::new(), moves: Vec::new() };
+            return Plan { changes, begin: begin_payload(0), ops, problems, positions: Vec::new(), dmr: Vec::new(), moves: Vec::new() };
         }
         (_, Err(p)) => {
             problems.push(p);
-            return Plan { changes, begin: begin_payload(0), ops, problems, positions: Vec::new(), moves: Vec::new() };
+            return Plan { changes, begin: begin_payload(0), ops, problems, positions: Vec::new(), dmr: Vec::new(), moves: Vec::new() };
         }
     };
     let (bz, bc) = &base_parts;
@@ -215,7 +218,11 @@ pub fn plan(base: &Set, want: &Set) -> Plan {
     if new.len() != wc.len() {
         problems.push(Problem { what: "set".into(), number: 0, error: "two channels have the same number".into() });
     }
+    let mut dmr_channels = Vec::new();
     for (num, (_, v)) in old.iter().filter(|(n, _)| !new.contains_key(n)) {
+        if v.dmr.is_some() {
+            dmr_channels.push(v.number); // its DMR table entry goes with it
+        }
         changes.push(Change {
             what: "channel",
             number: v.number,
@@ -249,14 +256,27 @@ pub fn plan(base: &Set, want: &Set) -> Plan {
             positions.push(v.number);
             Field { field: "position".into(), from: pos_text(from), to: pos_text(v.pos) }
         });
+        // DMR-1: the channel's DMR entry likewise goes to its own table, after the channel records.
+        let from_dmr = was.and_then(|(_, ov)| ov.dmr);
+        let dmr = (from_dmr != v.dmr).then(|| {
+            dmr_channels.push(v.number);
+            Field { field: "dmr".into(), from: dmr_text(from_dmr), to: dmr_text(v.dmr) }
+        });
         if was.is_some_and(|(oc, _)| oc == c) {
-            if let Some(f) = pos {
+            if pos.is_some() || dmr.is_some() {
+                let mut fs = Vec::new();
+                if let Some(f) = pos {
+                    fs.push(f);
+                }
+                if let Some(f) = dmr {
+                    fs.push(f);
+                }
                 changes.push(Change {
                     what: "channel",
                     number: v.number,
                     kind: "changed",
                     name: v.name.clone(),
-                    fields: vec![f],
+                    fields: fs,
                 });
             }
             continue;
@@ -272,6 +292,7 @@ pub fn plan(base: &Set, want: &Set) -> Plan {
             fs
         });
         fs.extend(pos);
+        fs.extend(dmr);
         changes.push(Change {
             what: "channel",
             number: v.number,
@@ -312,9 +333,26 @@ pub fn plan(base: &Set, want: &Set) -> Plan {
         });
     }
 
-    problems.extend(dry_run(&base_parts, &ops, &want_parts));
+    // DMR-1: the DMR entries to write (empty clears one), by channel number 0-4031.
+    let dmr_writes: Vec<(u16, Vec<u8>)> = dmr_channels
+        .iter()
+        .filter_map(|&n| {
+            let num = n - 1;
+            let rec = match new.get(&num) {
+                Some((_, v)) => v.dmr_record().ok().flatten().unwrap_or_default(),
+                None => Vec::new(),
+            };
+            Some((num, rec))
+        })
+        .collect();
+    problems.extend(dry_run(&base_parts, &ops, &want_parts, &dmr_writes));
     let moves = crate::arrange::moved_channels(base, want);
-    Plan { changes, begin: begin_payload(ops.len() as u16), ops, problems, positions, moves }
+    Plan { changes, begin: begin_payload(ops.len() as u16), ops, problems, positions, dmr: dmr_channels, moves }
+}
+
+/// A DMR entry as the diff shows it: "CC 7, TS 2, TG 91", or empty for none (the radio's defaults).
+fn dmr_text(d: Option<super::channels::DmrCfg>) -> String {
+    d.map_or_else(String::new, |d| format!("CC {}, TS {}, TG {}", d.cc, d.ts, d.tg))
 }
 
 /// The channel writes in an order that never takes a zone past its 256 on the way (CHAN-35: the radio refuses the
@@ -396,7 +434,7 @@ pub(crate) fn many_body(m: u8, p: &[u8]) -> Option<Vec<u8>> {
     Some(b)
 }
 
-fn dry_run(base: &Parts, ops: &[Op], want: &Parts) -> Vec<Problem> {
+fn dry_run(base: &Parts, ops: &[Op], want: &Parts, dmr_writes: &[(u16, Vec<u8>)]) -> Vec<Problem> {
     let mut r = RadioSide::new();
     r.seed(&base.0, &base.1);
     let mut out = Vec::new();
@@ -416,6 +454,14 @@ fn dry_run(base: &Parts, ops: &[Op], want: &Parts) -> Vec<Problem> {
                 out.push(Problem { what: op.what.into(), number: op.number, error: reason(s, &rest) });
                 break;
             }
+        }
+    }
+    // DMR-1: the per-channel DMR entries, as Console writes them after the channels (WRITE_MANY what 18).
+    for (i, rec) in dmr_writes {
+        let (s, rest) = r.write_one(what::DMR_CHANNEL, *i, rec);
+        if s != 0 {
+            out.push(Problem::channel(i + 1, reason(s, &rest)));
+            break;
         }
     }
     r.ask(msg::END, &[]);
@@ -439,6 +485,18 @@ fn dry_run(base: &Parts, ops: &[Op], want: &Parts) -> Vec<Problem> {
                 number: 0,
                 error: "the channel count would not match the table".into(),
             });
+        }
+        for (i, rec) in dmr_writes {
+            let want = if rec.is_empty() { None } else { crate::lists::dmr_channel_from_record(rec) };
+            let got = r.store.data().dmr_channel(*i).map(|c| crate::lists::DmrChannel {
+                num: c.num,
+                cc: c.cc,
+                ts: c.ts,
+                tg: c.tg,
+            });
+            if got != want {
+                out.push(Problem::channel(i + 1, "the radio would store this DMR entry differently".into()));
+            }
         }
     }
     out
@@ -487,6 +545,9 @@ pub struct BackupRecord {
     pub name: String,
     /// The record as the link carries it, hex.
     pub record: String,
+    /// DMR-1: the channel's DMR table entry (CC/TS/TG), `None` when it uses the radio's defaults; left out on zones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dmr: Option<super::channels::DmrCfg>,
     /// A channel's position (CHAN-2, LINK-53), `[lat, lon]` in degrees; left out when it has none (and on zones).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<Position>,
@@ -534,6 +595,7 @@ pub fn backup(set: &Set, saved: &str, radio: BTreeMap<String, String>) -> Result
                 number: v.number,
                 name: v.name.clone(),
                 record: hex(&zone_record(n.as_bytes(), c)),
+                dmr: None,
                 pos: None,
             })
             .collect(),
@@ -544,6 +606,7 @@ pub fn backup(set: &Set, saved: &str, radio: BTreeMap<String, String>) -> Result
                 number: v.number,
                 name: v.name.clone(),
                 record: hex(&channel_record(c)),
+                dmr: v.dmr,
                 pos: v.pos,
             })
             .collect(),
@@ -582,6 +645,11 @@ pub fn restore(text: &str) -> Result<(Set, Backup), String> {
     let pos: BTreeMap<u16, Position> = b.channels.iter().filter_map(|c| Some((c.number, c.pos?))).collect();
     for c in &mut set.channels {
         c.pos = pos.get(&c.number).copied();
+    }
+    // DMR entries (DMR-1) beside them too; a file from before them has none.
+    let dmr: BTreeMap<u16, super::channels::DmrCfg> = b.channels.iter().filter_map(|c| Some((c.number, c.dmr?))).collect();
+    for c in &mut set.channels {
+        c.dmr = dmr.get(&c.number).copied();
     }
     Ok((set, b))
 }
@@ -644,6 +712,44 @@ mod tests {
         assert_eq!(f, [("name", "North hill", "North hill rpt"), ("power", "Low", "High")]);
     }
 
+    /// DMR-1: a channel in mode DMR saves its DMR table entry (CC/TS/TG) in `what::DMR_CHANNEL`, by the channel's
+    /// number; an entry-only change writes no channel record, and clearing it writes an empty record.
+    #[test]
+    fn dmr_channel_saves_its_entry() {
+        let b = base();
+        let mut w = b.clone();
+        w.channels[1].mode = "DMR".into();
+        w.channels[1].dmr = Some(crate::channels::DmrCfg { cc: 7, ts: 2, tg: 91 });
+        let p = plan(&b, &w);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(p.dmr, [10]);
+        assert!(p.ops.iter().any(|o| o.what == "channel" && o.number == 10));
+        let ch = p.changes.iter().find(|c| c.number == 10).unwrap();
+        assert!(ch.fields.iter().any(|f| f.field == "dmr" && f.to == "CC 7, TS 2, TG 91"), "{:?}", ch.fields);
+
+        let mut w2 = w.clone();
+        w2.channels[1].dmr = Some(crate::channels::DmrCfg { cc: 3, ts: 1, tg: 42 });
+        let p2 = plan(&w, &w2);
+        assert!(p2.problems.is_empty(), "{:?}", p2.problems);
+        assert_eq!(p2.dmr, [10]);
+        assert!(!p2.ops.iter().any(|o| o.what == "channel" && o.number == 10), "the channel record is unchanged");
+        assert_eq!(p2.changes.len(), 1);
+        assert!(p2.changes[0]
+            .fields
+            .iter()
+            .any(|f| f.field == "dmr" && f.from == "CC 7, TS 2, TG 91" && f.to == "CC 3, TS 1, TG 42"));
+
+        let mut w3 = w2.clone();
+        w3.channels[1].dmr = None;
+        let p3 = plan(&w2, &w3);
+        assert!(p3.problems.is_empty(), "{:?}", p3.problems);
+        assert_eq!(p3.dmr, [10], "clearing the entry sends an empty record");
+
+        let mut bad = w.clone();
+        bad.channels[1].dmr = Some(crate::channels::DmrCfg { cc: 16, ts: 1, tg: 1 });
+        assert!(!plan(&b, &bad).problems.is_empty(), "the entry's ranges are checked");
+    }
+
     /// LINK-53: a position set, moved or cleared is a change of its own (the `position` field; no record op when
     /// the channel is otherwise as the radio has it), and `positions` lists the channels to send.
     #[test]
@@ -676,16 +782,19 @@ mod tests {
     fn backup_keeps_positions() {
         let mut s = base();
         s.channels[1].pos = Position::from_degrees(45.4215, -75.6972);
+        s.channels[1].dmr = Some(crate::channels::DmrCfg { cc: 7, ts: 2, tg: 91 });
         let text = backup(&s, "2026-10-30T00:00:00Z", BTreeMap::new()).unwrap();
         assert!(text.contains("\"pos\": [\n        45.4215,\n        -75.6972\n      ]"), "{text}");
         assert_eq!(text.matches("\"pos\"").count(), 1, "only where there is one");
+        assert_eq!(text.matches("\"dmr\"").count(), 1, "only where there is one");
         assert_eq!(restore(&text).unwrap().0, s);
         let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
         for c in v["channels"].as_array_mut().unwrap() {
             c.as_object_mut().unwrap().remove("pos");
+            c.as_object_mut().unwrap().remove("dmr");
         }
         let old = restore(&v.to_string()).unwrap().0;
-        assert!(old.channels.iter().all(|c| c.pos.is_none()));
+        assert!(old.channels.iter().all(|c| c.pos.is_none() && c.dmr.is_none()));
         v["channels"][0]["pos"] = serde_json::json!([95.0, 0.0]);
         assert!(restore(&v.to_string()).unwrap_err().contains("pos"));
     }

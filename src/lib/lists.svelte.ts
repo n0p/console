@@ -6,6 +6,12 @@
 // write order are the core's (core/src/lists.rs); only a radio whose HELLO says caps 128 has them.
 import { backupFailed } from "./backupError";
 import {
+  dmrChannelCheck,
+  dmrChannelFromRecord,
+  dmrChannelRecord,
+  dmrContactCheck,
+  dmrContactFromRecord,
+  dmrContactRecord,
   dtmfCheck,
   dtmfFromRecord,
   dtmfRecord,
@@ -21,6 +27,8 @@ import {
   waypointFromRecord,
   waypointRecord,
   waypointWrites,
+  type DmrChannel,
+  type DmrContact,
   type DtmfMemory,
   type PagerName,
   type QuickMessage,
@@ -61,7 +69,7 @@ function memo<T>(check: (v: T) => string | undefined): (v: T) => string | undefi
   };
 }
 
-export type ListKey = "quick" | "waypoints" | "dtmf" | "pager";
+export type ListKey = "quick" | "waypoints" | "dtmf" | "pager" | "dmrChannels" | "dmrContacts";
 
 abstract class ListEditor<T> {
   abstract readonly key: ListKey;
@@ -634,6 +642,172 @@ class PagerNames extends ListEditor<PagerName | null> {
   }
 }
 
+/** DMR-1: the DMR channel table (what 18): each channel number (0-4031, channel 1's is 0) with its colour code,
+ *  timeslot and talkgroup; a channel with no entry uses the radio's DMR defaults. Sparse: only entries are held. */
+class DmrChannels extends ListEditor<DmrChannel> {
+  readonly key = "dmrChannels";
+  readonly noun = "DMR channel entries";
+  readonly end = P?.limits?.dmrChannels ?? 4032;
+  what() {
+    return P.what.DMR_CHANNEL;
+  }
+  empty() {
+    return [];
+  }
+  decode(m: Map<number, Uint8Array>) {
+    return [...m.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .flatMap(([i, r]) => {
+        const c = dmrChannelFromRecord(r);
+        return c ? [{ ...c, num: i }] : [];
+      });
+  }
+  problem = memo((c: DmrChannel) => dmrChannelCheck(c));
+  /** The entry for a channel number (0-4031), if it has one. */
+  entry(num: number): DmrChannel | undefined {
+    return (this.items as DmrChannel[]).find((c: DmrChannel) => c.num === num);
+  }
+  plan(base: DmrChannel[], want: DmrChannel[], checks: boolean): ListPlan {
+    const changes: ListChange[] = [];
+    const writes: Rec[] = [];
+    const problems: string[] = [];
+    const bmap = new Map(base.map((c) => [c.num, c]));
+    const wmap = new Map(want.map((c) => [c.num, c]));
+    const nums = [...new Set([...bmap.keys(), ...wmap.keys()])].sort((x, y) => x - y);
+    for (const num of nums) {
+      const b = bmap.get(num);
+      const w = wmap.get(num);
+      if (same(b, w)) continue;
+      const label = `Channel ${num + 1}`;
+      const fields: ListField[] = [];
+      if (!b && w) {
+        fields.push({ field: "cc", from: "", to: String(w.cc) }, { field: "ts", from: "", to: String(w.ts) }, { field: "tg", from: "", to: String(w.tg) });
+        changes.push({ kind: "added", label, name: "", fields });
+      } else if (b && !w) {
+        changes.push({ kind: "deleted", label, name: "", fields });
+      } else if (b && w) {
+        if (b.cc !== w.cc) fields.push({ field: "cc", from: String(b.cc), to: String(w.cc) });
+        if (b.ts !== w.ts) fields.push({ field: "ts", from: String(b.ts), to: String(w.ts) });
+        if (b.tg !== w.tg) fields.push({ field: "tg", from: String(b.tg), to: String(w.tg) });
+        changes.push({ kind: "changed", label, name: "", fields });
+      }
+      if (!checks) continue;
+      writes.push({ index: num, record: dmrChannelRecord(w ?? null) });
+      if (w) {
+        const p = this.problem(w);
+        if (p) problems.push(`channel ${num + 1}: ${p}`);
+      }
+    }
+    return { changes, writes, problems };
+  }
+  fileText(list: DmrChannel[], saved: string, r: Record<string, string>) {
+    return JSON.stringify({ format: "ferrite-console-dmr-channels", version: 1, saved, radio: r, entries: list }, null, 2);
+  }
+  parseFile(text: string) {
+    const f = JSON.parse(text) as { format?: string; entries?: DmrChannel[] };
+    if (f?.format !== "ferrite-console-dmr-channels" || !Array.isArray(f.entries)) throw new Error("not a DMR channels file");
+    return f.entries.map((c) => ({ num: c.num, cc: c.cc, ts: c.ts, tg: c.tg }));
+  }
+  /** One channel's entry: cc/ts/tg (defaults 1/1/1 when it had none). */
+  edit(num: number, patch: Partial<Pick<DmrChannel, "cc" | "ts" | "tg">>) {
+    if (num < 0 || num >= this.end) return;
+    const was = this.entry(num);
+    const next: DmrChannel = { ...(was ?? { num, cc: 1, ts: 1, tg: 1 }), ...patch, num };
+    const list = (this.items as DmrChannel[]).filter((c: DmrChannel) => c.num !== num).concat(next).sort((a, b) => a.num - b.num);
+    this.set(list);
+  }
+  /** Removes a channel's entry (back to the radio's DMR defaults). */
+  clear(num: number) {
+    if (!this.entry(num)) return;
+    this.set((this.items as DmrChannel[]).filter((c: DmrChannel) => c.num !== num));
+  }
+}
+
+/** DMR-1: DMR contacts and talkgroups (what 19): places 0-255, each empty or a kind (0 private, 1 talkgroup), a
+ *  24-bit ID and a name of 1-16 characters. */
+export type DmrContactItem = DmrContact & { index: number };
+class DmrContacts extends ListEditor<DmrContactItem> {
+  readonly key = "dmrContacts";
+  readonly noun = "DMR contacts";
+  readonly end = P?.limits?.dmrContacts ?? 256;
+  what() {
+    return P.what.DMR_CONTACT;
+  }
+  empty() {
+    return [];
+  }
+  decode(m: Map<number, Uint8Array>) {
+    return [...m.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .flatMap(([i, r]) => {
+        const c = dmrContactFromRecord(r);
+        return c ? [{ ...c, index: i }] : [];
+      });
+  }
+  problem = memo((c: DmrContact) => dmrContactCheck(c));
+  plan(base: DmrContactItem[], want: DmrContactItem[], checks: boolean): ListPlan {
+    const changes: ListChange[] = [];
+    const writes: Rec[] = [];
+    const problems: string[] = [];
+    const bmap = new Map(base.map((c) => [c.index, c]));
+    const wmap = new Map(want.map((c) => [c.index, c]));
+    const idxs = [...new Set([...bmap.keys(), ...wmap.keys()])].sort((x, y) => x - y);
+    const fieldsOf = (a: DmrContactItem | undefined, b: DmrContactItem | undefined, out: ListField[]) => {
+      if ((a?.kind ?? -1) !== (b?.kind ?? -1)) out.push({ field: "kind", from: a ? String(a.kind) : "", to: b ? String(b.kind) : "" });
+      if ((a?.id ?? -1) !== (b?.id ?? -1)) out.push({ field: "id", from: a ? String(a.id) : "", to: b ? String(b.id) : "" });
+      if ((a?.name ?? "") !== (b?.name ?? "")) out.push({ field: "name", from: a?.name ?? "", to: b?.name ?? "" });
+    };
+    for (const i of idxs) {
+      const b = bmap.get(i);
+      const w = wmap.get(i);
+      if (same(b && { kind: b.kind, id: b.id, name: b.name }, w && { kind: w.kind, id: w.id, name: w.name })) continue;
+      const label = `Contact ${i + 1}`;
+      const fields: ListField[] = [];
+      fieldsOf(b, w, fields);
+      const kind = !b ? "added" : !w ? "deleted" : "changed";
+      changes.push({ kind, label, name: w?.name ?? b?.name ?? "", fields });
+      if (!checks) continue;
+      writes.push({ index: i, record: dmrContactRecord(w ? { kind: w.kind, id: w.id, name: w.name } : null) });
+      if (w) {
+        const p = this.problem(w);
+        if (p) problems.push(`contact ${i + 1}: ${p}`);
+      }
+    }
+    return { changes, writes, problems };
+  }
+  fileText(list: DmrContactItem[], saved: string, r: Record<string, string>) {
+    return JSON.stringify(
+      { format: "ferrite-console-dmr-contacts", version: 1, saved, radio: r, contacts: list.map((c) => ({ place: c.index, kind: c.kind, id: c.id, name: c.name })) },
+      null,
+      2,
+    );
+  }
+  parseFile(text: string) {
+    const f = JSON.parse(text) as { format?: string; contacts?: { place: number; kind: number; id: number; name: string }[] };
+    if (f?.format !== "ferrite-console-dmr-contacts" || !Array.isArray(f.contacts)) throw new Error("not a DMR contacts file");
+    return f.contacts.map((c) => ({ index: c.place, kind: c.kind, id: c.id, name: c.name }));
+  }
+  /** A new contact in the first free place, its index; null when all 256 are taken. */
+  add(): number | null {
+    const items = this.items as DmrContactItem[];
+    const used = new Set(items.map((c: DmrContactItem) => c.index));
+    let i = 0;
+    while (i < this.end && used.has(i)) i++;
+    if (i >= this.end) return null;
+    const c: DmrContactItem = { index: i, kind: 1, id: 1, name: `Talkgroup ${i + 1}` };
+    this.set([...items, c].sort((a, b) => a.index - b.index));
+    return i;
+  }
+  edit(index: number, patch: Partial<Pick<DmrContact, "kind" | "id" | "name">>) {
+    this.set((this.items as DmrContactItem[]).map((c: DmrContactItem) => (c.index === index ? { ...c, ...patch, index } : c)));
+  }
+  remove(index: number) {
+    const items = this.items as DmrContactItem[];
+    if (!items.some((c: DmrContactItem) => c.index === index)) return;
+    this.set(items.filter((c: DmrContactItem) => c.index !== index));
+  }
+}
+
 /** One IndexedDB record a list: the list being edited and what it was read as. */
 const kept = (() => {
   const open = () =>
@@ -666,16 +840,18 @@ export const quick = new QuickMessages();
 export const waypoints = new Waypoints();
 export const dtmf = new DtmfMemories();
 export const pager = new PagerNames();
-export const lists = { quick, waypoints, dtmf, pager };
+export const dmrChannels = new DmrChannels();
+export const dmrContacts = new DmrContacts();
+export const lists = { quick, waypoints, dtmf, pager, dmrChannels, dmrContacts };
 
 if (typeof indexedDB !== "undefined" && typeof window !== "undefined") {
-  for (const l of [quick, waypoints, dtmf, pager]) {
+  for (const l of [quick, waypoints, dtmf, pager, dmrChannels, dmrContacts]) {
     l.keep();
     void l.restore();
   }
   // A page closed with changes not written asks first.
   window.addEventListener("beforeunload", (e) => {
-    if (quick.pending + waypoints.pending + dtmf.pending + pager.pending) {
+    if (quick.pending + waypoints.pending + dtmf.pending + pager.pending + dmrChannels.pending + dmrContacts.pending) {
       e.preventDefault();
       e.returnValue = "";
     }

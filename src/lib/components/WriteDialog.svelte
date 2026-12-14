@@ -44,6 +44,7 @@
     low: "start",
     high: "end",
     skipped: "skipped",
+    dmr: "DMR CC/TS/TG",
   };
   /** The change list's one-line summary (the list itself is folded: most writes don't need reading row by row). */
   const summary = $derived(

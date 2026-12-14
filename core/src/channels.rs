@@ -245,6 +245,15 @@ pub fn parse_tone(w: &str) -> Result<u16, String> {
     Ok(t)
 }
 
+/// A DMR channel-table entry as the channel editor shows it (DMR-1): colour code 0-15, timeslot 1-2 and talkgroup
+/// 1-16777215. Stored apart from the channel record in `what::DMR_CHANNEL`, by the channel's number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmrCfg {
+    pub cc: u8,
+    pub ts: u8,
+    pub tg: u32,
+}
+
 /// A channel as the table shows and edits it. `number` is as the radio shows it, 1-4000.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChanView {
@@ -256,7 +265,7 @@ pub struct ChanView {
     pub duplex: String,
     /// MHz: the shift (+/-), or the split's TX frequency; empty for simplex.
     pub offset: String,
-    /// FM, NFM, AM, NAM, WFM (and USB, LSB, CW on an HF channel).
+    /// FM, NFM, AM, NAM, WFM (and USB, LSB, CW on an HF channel, DMR and M17 on a digital one).
     pub mode: String,
     pub rx_tone: String,
     pub tx_tone: String,
@@ -283,6 +292,9 @@ pub struct ChanView {
     /// Where the channel is (CHAN-2), read and written apart from the record (LINK-53); left out when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<Position>,
+    /// DMR-1: the channel's DMR table entry; absent (None) when the radio's DMR defaults apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dmr: Option<DmrCfg>,
 }
 
 /// A channel's position (CHAN-2, LINK-53) in 1e-7 degree, north and east positive, as the radio holds it. In JSON
@@ -418,6 +430,7 @@ impl ChanView {
             tail: TAILS[c.tail() as usize].into(),
             keep: c.flags & !FLAGS_SHOWN,
             pos: None,
+            dmr: None,
         }
     }
 
@@ -505,9 +518,39 @@ impl ChanView {
         ChanView { duplex: dir.to_string(), offset: mhz_text(mhz), ..self.clone() }.normal()
     }
 
-    /// The view as the radio would hold it (each field through [`ChanView::channel`] and back), its position kept.
+    /// The view as the radio would hold it (each field through [`ChanView::channel`] and back), its position and
+    /// DMR entry kept.
     pub fn normal(&self) -> Result<ChanView, String> {
-        Ok(ChanView { pos: self.pos, ..ChanView::of(&self.channel()?) })
+        Ok(ChanView { pos: self.pos, dmr: self.dmr, ..ChanView::of(&self.channel()?) })
+    }
+
+    /// DMR-1: the channel's DMR table entry (by its number, 0-4031), or None when the channel has none (the
+    /// radio's defaults apply). The entry's ranges are checked here; the record is ferrite's own encoding.
+    pub fn dmr_entry(&self) -> Result<Option<crate::lists::DmrChannel>, String> {
+        let Some(d) = self.dmr else { return Ok(None) };
+        if !(1..=MAX_CHANNELS).contains(&self.number) {
+            return Err(format!("number: 1 to {MAX_CHANNELS}"));
+        }
+        if d.cc > 15 {
+            return Err("dmr colour code: 0 to 15".into());
+        }
+        if !(1..=2).contains(&d.ts) {
+            return Err("dmr timeslot: 1 or 2".into());
+        }
+        if d.tg == 0 || d.tg > 0x00FF_FFFF {
+            return Err("dmr talkgroup: 1 to 16777215".into());
+        }
+        Ok(Some(crate::lists::DmrChannel {
+            num: self.number - 1,
+            cc: d.cc,
+            ts: d.ts,
+            tg: d.tg,
+        }))
+    }
+
+    /// DMR-1: the channel's DMR entry record for `what::DMR_CHANNEL`, or None when it has none.
+    pub fn dmr_record(&self) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.dmr_entry()?.map(|e| crate::lists::dmr_channel_record(Some(&e))))
     }
 
     /// A new channel at `number` (1-4000) on `rx`: the radio's VFO defaults, squelch Global (the slot's level).
@@ -575,6 +618,9 @@ impl ChanView {
         c.flags |= self.keep & !FLAGS_SHOWN;
         c.set_end_tone(pick(&END_TONES, &self.end_tone, "end tone")? as u8);
         c.set_tail(pick(&TAILS, &self.tail, "tail")? as u8);
+        if self.dmr.is_some() {
+            self.dmr_entry()?;
+        }
         Ok(c)
     }
 }
@@ -670,6 +716,9 @@ pub fn choices() -> serde_json::Value {
         "maxChannels": MAX_CHANNELS,
         "maxZones": crate::radioside::MAX_ZONES,
         "zoneCap": ZONE_CAP,
+        "dmrChannels": crate::lists::DMR_CHANNEL_COUNT,
+        "dmrContacts": crate::lists::DMR_CONTACT_COUNT,
+        "dmrKinds": crate::lists::DMR_KINDS,
     })
 }
 
@@ -905,6 +954,44 @@ mod tests {
             }
             assert!(b.channel().is_err(), "{bad:?}");
         }
+    }
+
+    /// DMR-1: DMR and M17 are valid modes (ferrite's MODES); a DMR channel carries its table entry (CC, TS, TG),
+    /// kept through `normal` and encoded by ferrite's own `dmr_ch_encode`.
+    #[test]
+    fn dmr_and_m17_modes_and_dmr_entry() {
+        assert!(MODES.contains(&"DMR"), "MODES has DMR");
+        assert!(MODES.contains(&"M17"), "MODES has M17");
+        let mut v = ChanView::new(12, 430_000_000);
+        v.mode = "DMR".into();
+        assert!(v.channel().is_ok());
+        v.dmr = Some(DmrCfg { cc: 7, ts: 2, tg: 91 });
+        let c = v.channel().unwrap();
+        assert_eq!(MODES[c.cfg.mode as usize], "DMR");
+        let e = v.dmr_entry().unwrap().unwrap();
+        assert_eq!(e, crate::lists::DmrChannel { num: 11, cc: 7, ts: 2, tg: 91 });
+        assert_eq!(crate::lists::dmr_channel_from_record(&v.dmr_record().unwrap().unwrap()), Some(e));
+        assert_eq!(v.normal().unwrap().dmr, v.dmr);
+        assert!(!serde_json::to_string(&v).unwrap().contains("\"dmr\":null"));
+        let mut m = v.clone();
+        m.mode = "M17".into();
+        m.dmr = None;
+        assert_eq!(MODES[m.channel().unwrap().cfg.mode as usize], "M17");
+        assert_eq!(m.dmr_entry().unwrap(), None);
+        assert_eq!(m.dmr_record().unwrap(), None);
+        for bad in [
+            DmrCfg { cc: 16, ts: 1, tg: 1 },
+            DmrCfg { cc: 1, ts: 3, tg: 1 },
+            DmrCfg { cc: 1, ts: 1, tg: 0 },
+            DmrCfg { cc: 1, ts: 1, tg: 0x0100_0000 },
+        ] {
+            let mut b = v.clone();
+            b.dmr = Some(bad);
+            assert!(b.channel().is_err(), "{bad:?}");
+        }
+        let mut plain = v.clone();
+        plain.dmr = None;
+        assert!(plain.channel().is_ok(), "no entry: the radio's DMR defaults apply");
     }
 
     #[test]

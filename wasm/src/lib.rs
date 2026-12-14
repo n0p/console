@@ -116,9 +116,11 @@ pub fn protocol() -> String {
                   "READ_MAX": ferrite_console_core::link::data::READ_MAX, "SECTOR": ferrite_console_core::link::data::SECTOR },
         "what": { "SETTINGS": what::SETTINGS, "CHANNEL": what::CHANNEL, "ZONE": what::ZONE, "PRESET": what::PRESET, "APRS": what::APRS, "POSITION": what::POSITION,
                   "QUICK": what::QUICK, "WAYPOINT": what::WAYPOINT, "DTMF": what::DTMF, "PRESET_SKIPS": what::PRESET_SKIPS,
-                  "SAT": what::SAT, "SAT_INFO": what::SAT_INFO, "RADIO": what::RADIO, "ACARS_OWN": what::ACARS_OWN, "PAGER_NAME": what::PAGER_NAME },
+                  "SAT": what::SAT, "SAT_INFO": what::SAT_INFO, "RADIO": what::RADIO, "ACARS_OWN": what::ACARS_OWN, "PAGER_NAME": what::PAGER_NAME,
+                  "DMR_CHANNEL": what::DMR_CHANNEL, "DMR_CONTACT": what::DMR_CONTACT },
         "limits": { "channels": channels::MAX_CHANNELS, "zones": ferrite_console_core::radioside::MAX_ZONES, "zoneCap": channels::ZONE_CAP,
-                    "contacts": lists::CONTACT_MAX, "waypoints": lists::WAYPOINT_MAX, "sats": sats::MAX },
+                    "contacts": lists::CONTACT_MAX, "waypoints": lists::WAYPOINT_MAX, "sats": sats::MAX,
+                    "dmrChannels": lists::DMR_CHANNEL_COUNT, "dmrContacts": lists::DMR_CONTACT_COUNT },
         "protocol": ferrite_console_core::link::PROTOCOL,
         "caps": { "LZ": ferrite_console_core::link::caps::LZ, "AUDIO": ferrite_console_core::link::caps::AUDIO, "LINE_CMDS": ferrite_console_core::link::caps::LINE_CMDS },
         "waypointAdd": lists::WAYPOINT_ADD,
@@ -394,6 +396,48 @@ pub fn pager_check(n: &str) -> Result<Option<String>, JsError> {
     Ok(lists::check_pager(&n))
 }
 
+/// DMR-1: a `WRITE_MANY` record of `what` 18 for a DMR channel entry (`{num, cc, ts, tg}`, JSON; `null` clears
+/// the channel's entry).
+#[wasm_bindgen]
+pub fn dmr_channel_record(c: &str) -> Result<Vec<u8>, JsError> {
+    let c: Option<lists::DmrChannel> = from_json(c, "DMR channel")?;
+    Ok(lists::dmr_channel_record(c.as_ref()))
+}
+
+/// DMR-1: a `READ_MANY` record of `what` 18 as `{num, cc, ts, tg}` (JSON), or undefined.
+#[wasm_bindgen]
+pub fn dmr_channel_from_record(rec: &[u8]) -> Option<String> {
+    lists::dmr_channel_from_record(rec).map(|c| json(&c))
+}
+
+/// DMR-1: why the radio would refuse a DMR channel entry (`{num, cc, ts, tg}`, JSON), or undefined.
+#[wasm_bindgen]
+pub fn dmr_channel_check(c: &str) -> Result<Option<String>, JsError> {
+    let c: lists::DmrChannel = from_json(c, "DMR channel")?;
+    Ok(lists::check_dmr_channel(&c))
+}
+
+/// DMR-1: a `WRITE_MANY` record of `what` 19 for a DMR contact or talkgroup (`{kind, id, name}`, JSON; `null`
+/// clears the place).
+#[wasm_bindgen]
+pub fn dmr_contact_record(c: &str) -> Result<Vec<u8>, JsError> {
+    let c: Option<lists::DmrContact> = from_json(c, "DMR contact")?;
+    Ok(lists::dmr_contact_record(c.as_ref()))
+}
+
+/// DMR-1: a `READ_MANY` record of `what` 19 as `{kind, id, name}` (JSON), or undefined.
+#[wasm_bindgen]
+pub fn dmr_contact_from_record(rec: &[u8]) -> Option<String> {
+    lists::dmr_contact_from_record(rec).map(|c| json(&c))
+}
+
+/// DMR-1: why the radio would refuse a DMR contact or talkgroup (`{kind, id, name}`, JSON), or undefined.
+#[wasm_bindgen]
+pub fn dmr_contact_check(c: &str) -> Result<Option<String>, JsError> {
+    let c: lists::DmrContact = from_json(c, "DMR contact")?;
+    Ok(lists::check_dmr_contact(&c))
+}
+
 /// TEXT-7: the factory quick messages (JSON list).
 #[wasm_bindgen]
 pub fn quick_factory() -> String {
@@ -419,6 +463,19 @@ pub fn waypoint_check(w: &str) -> Result<Option<String>, JsError> {
 pub fn dtmf_check(m: &str) -> Result<Option<String>, JsError> {
     let m: lists::DtmfMemory = from_json(m, "DTMF memory")?;
     Ok(lists::check_dtmf(&m))
+}
+
+/// DMR-1: the DMR colours, timeslots and contact kinds the editors offer, as JSON.
+#[wasm_bindgen]
+pub fn dmr_choices() -> String {
+    json(&serde_json::json!({
+        "cc": (0..=lists::DMR_CC_MAX).map(|c| c.to_string()).collect::<Vec<_>>(),
+        "ts": ["1", "2"],
+        "kinds": lists::DMR_KINDS,
+        "channels": lists::DMR_CHANNEL_COUNT,
+        "contacts": lists::DMR_CONTACT_COUNT,
+        "idMax": lists::DMR_ID_MAX,
+    }))
 }
 
 /// LINK-58: a `WRITE_MANY` record of `what` 11 for a range preset's skip list (JSON list of frequencies, 10 Hz;

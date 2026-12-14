@@ -20,6 +20,8 @@ import {
   type ChirpNewZone,
   decodePresets,
   decodeSet,
+  dmrChannelFromRecord,
+  dmrChannelRecord,
   newChannel,
   newPreset,
   newZone,
@@ -78,9 +80,9 @@ export type WriteStep =
   | ({ step: "writing"; plan: Plan; home: HomeOp | null; done: number } & Pre)
   | ({ step: "done"; plan: Plan; home: HomeOp | null; verified: boolean; error: string; written: number; kept: Backup } & Pre);
 
-/** How many changes a write makes: the plan's records, the positions, the range presets and the home channel. */
+/** How many changes a write makes: the plan's records, the positions, the DMR entries, the range presets and the home channel. */
 export const writeCount = (w: { plan: Plan; home: HomeOp | null } & Pre) =>
-  w.plan.ops.length + w.plan.positions.length + (w.presets?.ops.length ?? 0) + (w.presets?.skips.length ?? 0) + (w.home ? 1 : 0);
+  w.plan.ops.length + w.plan.positions.length + w.plan.dmr.length + (w.presets?.ops.length ?? 0) + (w.presets?.skips.length ?? 0) + (w.home ? 1 : 0);
 
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 /** JSON with keys sorted: the core's objects come with keys in either struct or sorted order. */
@@ -119,6 +121,8 @@ export type ChannelsFile = { format: string; version: number; zones: unknown[]; 
 
 /** A channel's `pos` as an object to spread: none leaves the key out (the core's JSON has no `pos` without one). */
 const posOf = (p: [number, number] | undefined): { pos?: [number, number] } => (p ? { pos: p } : {});
+/** A channel's `dmr` entry as an object to spread: none leaves the key out. */
+const dmrOf = (d: Channel["dmr"]): { dmr?: Channel["dmr"] } => (d ? { dmr: d } : {});
 
 export function stamp(d = new Date()) {
   const p = (n: number) => String(n).padStart(2, "0");
@@ -276,6 +280,18 @@ class Channels {
         const r = posmap.get(c.number - 1);
         const p = r ? positionFromRecord(r) : null;
         if (p) c.pos = p;
+      }
+      // DMR-1: per-channel DMR entries (a read lists only the channels that have one); a radio without the table
+      // leaves the channels at the radio's DMR defaults.
+      try {
+        const dmap = await link.readMany(P.what.DMR_CHANNEL, 0, P.limits.dmrChannels ?? max);
+        for (const c of set.channels) {
+          const r = dmap.get(c.number - 1);
+          const d = r ? dmrChannelFromRecord(r) : null;
+          if (d) c.dmr = { cc: d.cc, ts: d.ts, tg: d.tg };
+        }
+      } catch {
+        /* a radio without the DMR table */
       }
       // Range presets (MENU 0 1 4): INFO says how many.
       let presets: Preset[] | null = null;
@@ -445,7 +461,7 @@ class Channels {
     if (!w || w.step !== "review" || !link || w.plan.problems.length) return;
     const { plan, home, presets, kept } = w;
     this.write = { step: "writing", plan, home, done: 0, presets };
-    debugLog(`write: ${plan.ops.length} ops (${plan.changes.length} changes), ${plan.positions.length} positions, presets ${presets?.ops.length ?? 0}, home ${home ? "yes" : "no"}; via ${radio.kind} ${radio.baud ?? ""}`);
+    debugLog(`write: ${plan.ops.length} ops (${plan.changes.length} changes), ${plan.positions.length} positions, ${plan.dmr.length} DMR, presets ${presets?.ops.length ?? 0}, home ${home ? "yes" : "no"}; via ${radio.kind} ${radio.baud ?? ""}`);
     let error = "";
     let written = writeCount(w);
     radio.busy = "Writing channels";
@@ -467,9 +483,27 @@ class Channels {
           throw new Error(`positions: ${(e as Error).message}`);
         }
       }
+      // DMR-1: per-channel DMR entries after the records (a new channel must be there first); an empty record clears
+      // the channel's entry, back to the radio's defaults.
+      if (plan.dmr.length) {
+        const want = new Map<number, Channel["dmr"]>(
+          (this.table.channels as Channel[]).map((c: Channel): [number, Channel["dmr"]] => [c.number, c.dmr]),
+        );
+        const recs = plan.dmr.map((n) => {
+          const d = want.get(n);
+          return { index: n - 1, record: d ? dmrChannelRecord({ num: n - 1, cc: d.cc, ts: d.ts, tg: d.tg }) : dmrChannelRecord(null) };
+        });
+        try {
+          await link.writeRecords(P.what.DMR_CHANNEL, recs, (done) => {
+            this.write = { step: "writing", plan, home, done: plan.ops.length + plan.positions.length + done, presets };
+          });
+        } catch (e) {
+          throw new Error(`DMR channels: ${(e as Error).message}`);
+        }
+      }
       // Range presets, in a session of their own (deletions first: each kept one keeps its skipped frequencies).
       if (presets?.ops.length) {
-        const before = plan.ops.length + plan.positions.length;
+        const before = plan.ops.length + plan.positions.length + plan.dmr.length;
         try {
           await link.writeSession(new Uint8Array(presets.begin), presets.ops, (done) => {
             this.write = { step: "writing", plan, home, done: before + done, presets };
@@ -480,7 +514,7 @@ class Channels {
       }
       // LINK-58: the skip lists after the presets (a list stays with the preset in its place).
       if (presets?.skips.length) {
-        const before = plan.ops.length + plan.positions.length + presets.ops.length;
+        const before = plan.ops.length + plan.positions.length + plan.dmr.length + presets.ops.length;
         try {
           await link.writeRecords(
             P.what.PRESET_SKIPS,
@@ -598,7 +632,7 @@ class Channels {
       byNum.set(
         c.number,
         was
-          ? { ...c, squelch: was.squelch, busy: was.busy, reverse: was.reverse, aprs: was.aprs, hidden: was.hidden, end_tone: was.end_tone, tail: was.tail, keep: was.keep, ...posOf(c.pos ?? was.pos) }
+          ? { ...c, squelch: was.squelch, busy: was.busy, reverse: was.reverse, aprs: was.aprs, hidden: was.hidden, end_tone: was.end_tone, tail: was.tail, keep: was.keep, ...posOf(c.pos ?? was.pos), ...dmrOf(was.dmr) }
           : c,
       );
     }

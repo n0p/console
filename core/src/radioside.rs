@@ -33,6 +33,10 @@ pub struct MemStore {
     pub dtmf: RefCell<[(Option<Dtmf>, Buf<10>); DTMF_MEMS as usize]>,
     /// The pager names (DEC-24, LINK-75).
     pub pager: RefCell<[Option<ferrite_app::pager::PagerName>; ferrite_app::pager::NAMES as usize]>,
+    /// DMR-1: per-channel DMR entries, by channel number (0-4031).
+    pub dmr_channels: RefCell<BTreeMap<u16, ferrite_app::dmr::DmrChannel>>,
+    /// DMR-1: DMR contacts and talkgroups, by place (0-255).
+    pub dmr_contacts: RefCell<BTreeMap<u8, ferrite_app::dmr::DmrContact>>,
     /// The event log, newest first, and how many were ever logged (the sequence numbers, LINK-42, LINK-57).
     pub events: RefCell<Vec<Event>>,
     pub logged: Cell<u32>,
@@ -156,6 +160,12 @@ impl Data for MemStore {
     fn pager_name(&self, i: u8) -> Option<ferrite_app::pager::PagerName> {
         self.pager.borrow().get(i as usize).copied().flatten()
     }
+    fn dmr_channel(&self, num: u16) -> Option<ferrite_app::dmr::DmrChannel> {
+        self.dmr_channels.borrow().get(&num).copied()
+    }
+    fn dmr_contact(&self, i: u8) -> Option<ferrite_app::dmr::DmrContact> {
+        self.dmr_contacts.borrow().get(&i).copied()
+    }
     fn events(&self) -> u16 {
         self.events.borrow().len() as u16
     }
@@ -249,6 +259,24 @@ impl Data for MemStore {
             Op::Dtmf(i, m) => self.dtmf.borrow_mut().get_mut(i as usize).map(|x| *x = (m, if m.is_some() { x.1 } else { Buf::new() })).is_some(),
             Op::DtmfName(i, n) => self.dtmf.borrow_mut().get_mut(i as usize).map(|x| x.1 = n).is_some(),
             Op::PagerName(i, n) => self.pager.borrow_mut().get_mut(i as usize).map(|x| *x = n).is_some(),
+            Op::DmrChannel(c) if c.num >= ferrite_app::dmr::DMR_CHANNELS => false,
+            Op::DmrChannel(c) => {
+                self.dmr_channels.borrow_mut().insert(c.num, c.clamped());
+                true
+            }
+            Op::ClearDmrChannel(n) => {
+                self.dmr_channels.borrow_mut().remove(&n);
+                true
+            }
+            Op::DmrContact(i, _) if i as u16 >= ferrite_app::dmr::DMR_CONTACTS => false,
+            Op::DmrContact(i, c) => {
+                self.dmr_contacts.borrow_mut().insert(i, c);
+                true
+            }
+            Op::ClearDmrContact(i) => {
+                self.dmr_contacts.borrow_mut().remove(&i);
+                true
+            }
             Op::RenameZone(z, name) => self.zones.borrow_mut().get_mut(z as usize).map(|x| x.0 = name).is_some(),
             // CHAN-12: its channels go to no zone; the last zone goes away (as the sample store does it).
             Op::DeleteZone(z) => {

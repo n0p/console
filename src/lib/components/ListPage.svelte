@@ -16,6 +16,7 @@
     label,
     children,
     find,
+    files = true,
     notice = $bindable(null),
   }: {
     store: Store;
@@ -24,6 +25,8 @@
     children: Snippet;
     /** The toolbar's right side (a search box). */
     find?: Snippet;
+    /** False for a list Console doesn't save in a codeplug yet (Digital › DMR channels / contacts). */
+    files?: boolean;
     /** The notice at the bottom (an edit, with Undo): the page sets it too. */
     notice?: { text: string; undo: boolean } | null;
   } = $props();
@@ -120,6 +123,7 @@
       >
         Write to radio{#if pending}&nbsp;({plural(pending, "change")}){/if}
       </button>
+      {#if files}
       <div class="file">
         <button class="btn" aria-haspopup="menu" aria-expanded={menuOpen} onclick={() => (menuOpen = !menuOpen)}>File <span aria-hidden="true">▾</span></button>
         {#if menuOpen}
@@ -143,11 +147,12 @@
           </div>
         {/if}
       </div>
+      {/if}
       <button class="btn quiet" disabled={!store.history.length || busy} onclick={undo} title="Undo the last edit (Ctrl+Z, ⌘Z on a Mac)">↶ Undo</button>
     </div>
     {#if find}<div class="grp find">{@render find()}</div>{/if}
   </div>
-  <input bind:this={fileInput} type="file" accept={OPEN_ACCEPT} hidden onchange={open} />
+  {#if files}<input bind:this={fileInput} type="file" accept={OPEN_ACCEPT} hidden onchange={open} />{/if}
 
   {#if store.restored}
     <div class="restored" aria-live="polite">
